@@ -56,4 +56,17 @@ pip install -r client/requirements.txt
 python client/src/cp_client.py
 ```
 
+### Windows GUI Client
+
+```bash
+pip install -r client/requirements.txt
+python client/src/cp_client_gui.py
+```
+
+Build `.exe` (optional):
+
+```bash
+pip install pyinstaller
+pyinstaller --noconfirm --onefile --windowed --name ClipRelayGUI client/src/cp_client_gui.py
+```
 
