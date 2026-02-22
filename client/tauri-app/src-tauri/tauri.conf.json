@@ -26,6 +26,7 @@
   },
   "bundle": {
     "active": false,
+    "icon": ["icons/icon.ico"],
     "createUpdaterArtifacts": false,
     "shortDescription": "ClipRelay desktop client",
     "longDescription": "Clipboard relay desktop client built with Tauri + React."
