@@ -4,5 +4,8 @@
   "token": "abcd1234",
   "use_tls": true,
   "verbose": false,
+  "close_to_tray": true,
+  "autostart": false,
+  "autostart_minimized": true,
   "tray": true
 }
