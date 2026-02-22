@@ -1,44 +1,53 @@
-name: Build Windows GUI EXE
+name: Build Windows Tauri App
 
 on:
   push:
     branches: ["main"]
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
+
+concurrency:
+  group: tauri-windows-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: windows-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
-          python-version: "3.11"
-          cache: "pip"
+          node-version: "20"
 
-      - name: Install dependencies
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        working-directory: client/tauri-app
         shell: pwsh
-        run: |
-          python -m pip install --upgrade pip
-          if (Test-Path "client/requirements.txt") {
-            pip install -r "client/requirements.txt"
-          } elseif (Test-Path "requirements.txt") {
-            pip install -r "requirements.txt"
-          } else {
-            pip install websockets pyperclip pystray pillow
-          }
-          pip install pyinstaller
+        run: npm install
 
-      - name: Build GUI exe (PyInstaller)
+      - name: Build Tauri Windows app
+        working-directory: client/tauri-app
         shell: pwsh
-        run: |
-          pyinstaller --noconfirm --onefile --windowed --name ClipRelayGUI "client/src/cp_client_gui.py"
+        run: npm run tauri build
 
-      - name: Upload artifact
+      - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ClipRelayGUI-windows
-          path: dist/ClipRelayGUI.exe
+          name: ClipRelayGUI-windows-exe
+          path: client/tauri-app/src-tauri/target/release/cliprelay_tauri.exe
+          if-no-files-found: error
+
+      - name: Upload bundle artifact (if generated)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ClipRelayGUI-windows-bundle
+          path: client/tauri-app/src-tauri/target/release/bundle/**
+          if-no-files-found: warn

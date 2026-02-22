@@ -21,6 +21,7 @@ venv/
 
 # Node.js
 server/node_modules/
+client/tauri-app/node_modules/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
@@ -30,6 +31,9 @@ pnpm-debug.log*
 dist/
 build/
 *.spec
+client/tauri-app/dist/
+client/tauri-app/src-tauri/target/
+client/tauri-app/src-tauri/gen/
 
 # IDE/OS
 .vscode/
