@@ -1,19 +1,33 @@
 import asyncio
+import argparse
 import json
 import queue
 import re
+import sys
 import threading
 import time
-import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
+from tkinter import messagebox
 from urllib.parse import quote
 
 import pyperclip
 import websockets
 
 from cp_client import extract_code, load_config
+
+try:
+    import customtkinter as ctk
+except Exception:
+    ctk = None
+
+try:
+    import winreg
+except Exception:
+    winreg = None
+
+
+APP_AUTOSTART_NAME = "ClipRelayGUI"
+WINDOWS_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 def normalize_base(raw: str) -> str:
@@ -35,6 +49,134 @@ def build_ws_url(base: str, room: str, token: str, use_tls: bool) -> str:
     room_q = quote(room, safe="")
     token_q = quote(token, safe="")
     return f"{scheme}://{base}/ws?room={room_q}&token={token_q}"
+
+
+def is_windows() -> bool:
+    return sys.platform.startswith("win")
+
+
+def quote_arg(raw: str) -> str:
+    return '"' + raw.replace('"', '\\"') + '"'
+
+
+def build_autostart_command(start_minimized: bool) -> str:
+    args = []
+    if getattr(sys, "frozen", False):
+        args.append(str(Path(sys.executable).resolve()))
+    else:
+        args.append(str(Path(sys.executable).resolve()))
+        args.append(str(Path(__file__).resolve()))
+    if start_minimized:
+        args.append("--start-minimized")
+    return " ".join(quote_arg(x) for x in args)
+
+
+def get_windows_autostart_state() -> tuple[bool, bool]:
+    if not is_windows() or winreg is None:
+        return False, False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_KEY, 0, winreg.KEY_READ) as key:
+            command, _ = winreg.QueryValueEx(key, APP_AUTOSTART_NAME)
+            minimized = "--start-minimized" in str(command)
+            return True, minimized
+    except FileNotFoundError:
+        return False, False
+    except OSError:
+        return False, False
+
+
+def set_windows_autostart(enabled: bool, start_minimized: bool) -> tuple[bool, str]:
+    if not is_windows():
+        return False, "Autostart is only supported on Windows."
+    if winreg is None:
+        return False, "Windows registry module is unavailable."
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WINDOWS_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                command = build_autostart_command(start_minimized=start_minimized)
+                winreg.SetValueEx(key, APP_AUTOSTART_NAME, 0, winreg.REG_SZ, command)
+                return True, "Windows startup enabled."
+            try:
+                winreg.DeleteValue(key, APP_AUTOSTART_NAME)
+            except FileNotFoundError:
+                pass
+            return True, "Windows startup disabled."
+    except OSError as exc:
+        return False, f"Failed to update startup registry: {exc}"
+
+
+class TrayManager:
+    def __init__(self, on_show, on_hide, on_exit):
+        self.on_show = on_show
+        self.on_hide = on_hide
+        self.on_exit = on_exit
+        self.icon = None
+        self.thread: threading.Thread | None = None
+        self.ready = False
+        self.available = False
+        self.pystray = None
+        self.Image = None
+        self.ImageDraw = None
+        self._load_deps()
+
+    def _load_deps(self):
+        try:
+            import pystray
+            from PIL import Image, ImageDraw
+
+            self.pystray = pystray
+            self.Image = Image
+            self.ImageDraw = ImageDraw
+            self.available = True
+        except Exception:
+            self.available = False
+
+    def _build_image(self):
+        image = self.Image.new("RGB", (64, 64), color=(25, 118, 210))
+        draw = self.ImageDraw.Draw(image)
+        draw.rectangle((18, 14, 46, 50), outline=(255, 255, 255), width=4)
+        draw.rectangle((24, 8, 40, 16), outline=(255, 255, 255), width=4)
+        return image
+
+    def _run(self):
+        menu = self.pystray.Menu(
+            self.pystray.MenuItem("Show Window", lambda _icon, _item: self.on_show()),
+            self.pystray.MenuItem("Hide To Tray", lambda _icon, _item: self.on_hide()),
+            self.pystray.MenuItem("Exit", lambda _icon, _item: self.on_exit()),
+        )
+        self.icon = self.pystray.Icon("ClipRelayGUI", self._build_image(), "ClipRelay GUI", menu=menu)
+        self.ready = True
+        self.icon.run()
+
+    def start(self) -> bool:
+        if not self.available:
+            return False
+        if self.thread and self.thread.is_alive():
+            return True
+
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if self.ready:
+                return True
+            time.sleep(0.05)
+        return self.ready
+
+    def stop(self):
+        icon = self.icon
+        if icon is not None:
+            try:
+                icon.stop()
+            except Exception:
+                pass
+        if self.thread and self.thread.is_alive():
+            self.thread.join(timeout=2.0)
+        self.thread = None
+        self.icon = None
+        self.ready = False
 
 
 class RelayWorker:
@@ -161,7 +303,7 @@ class RelayWorker:
 
 
 class GuiApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root, start_minimized: bool):
         self.root = root
         self.root.title("ClipRelay Windows Client")
         self.root.geometry("860x560")
@@ -169,21 +311,41 @@ class GuiApp:
 
         self.events: queue.Queue[tuple[str, str]] = queue.Queue()
         self.worker: RelayWorker | None = None
-        self.last_code_var = tk.StringVar(value="")
-        self.status_var = tk.StringVar(value="idle")
+        self.last_code_var = ctk.StringVar(value="")
+        self.status_var = ctk.StringVar(value="idle")
+        self.is_hidden_to_tray = False
+        self.is_exiting = False
+        self._start_minimized = start_minimized
+        self._autostart_toggle_busy = False
 
         self.config_path = self._resolve_config_path()
-        self.config_path_var = tk.StringVar(value=str(self.config_path))
+        self.config_path_var = ctk.StringVar(value=str(self.config_path))
         initial = self._load_initial_config()
 
-        self.base_var = tk.StringVar(value=initial["base"])
-        self.room_var = tk.StringVar(value=initial["room"])
-        self.token_var = tk.StringVar(value=initial["token"])
-        self.use_tls_var = tk.BooleanVar(value=initial["use_tls"])
-        self.verbose_var = tk.BooleanVar(value=initial["verbose"])
+        self.base_var = ctk.StringVar(value=initial["base"])
+        self.room_var = ctk.StringVar(value=initial["room"])
+        self.token_var = ctk.StringVar(value=initial["token"])
+        self.use_tls_var = ctk.BooleanVar(value=initial["use_tls"])
+        self.verbose_var = ctk.BooleanVar(value=initial["verbose"])
+        self.close_to_tray_var = ctk.BooleanVar(value=initial["close_to_tray"])
+        self.autostart_var = ctk.BooleanVar(value=initial["autostart"])
+        self.autostart_minimized_var = ctk.BooleanVar(value=initial["autostart_minimized"])
+        self.autostart_var.trace_add("write", self._on_autostart_toggle)
+
+        self.tray = TrayManager(
+            on_show=self._tray_request_show,
+            on_hide=self._tray_request_hide,
+            on_exit=self._tray_request_exit,
+        )
 
         self._build_layout()
         self._append_log(f"Config file: {self.config_path}")
+        self._append_log("Tip: Save Config to apply startup settings.")
+        self._on_autostart_toggle()
+
+        if self._start_minimized:
+            self._append_log("Launch mode: start minimized to tray")
+            self.root.after(250, self._hide_to_tray)
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(100, self._drain_events)
@@ -209,6 +371,17 @@ class GuiApp:
         else:
             use_tls = as_bool(cfg.get("use_tls"), True)
         verbose = as_bool(cfg.get("verbose"), False)
+        close_to_tray = as_bool(cfg.get("close_to_tray"), True)
+        cfg_autostart = as_bool(cfg.get("autostart"), False)
+        cfg_autostart_minimized = as_bool(cfg.get("autostart_minimized"), True)
+
+        if is_windows():
+            os_autostart, os_autostart_minimized = get_windows_autostart_state()
+            autostart = os_autostart
+            autostart_minimized = os_autostart_minimized if os_autostart else cfg_autostart_minimized
+        else:
+            autostart = cfg_autostart
+            autostart_minimized = cfg_autostart_minimized
 
         return {
             "base": base,
@@ -216,61 +389,116 @@ class GuiApp:
             "token": token,
             "use_tls": use_tls,
             "verbose": verbose,
+            "close_to_tray": close_to_tray,
+            "autostart": autostart,
+            "autostart_minimized": autostart_minimized,
         }
 
     def _build_layout(self):
-        frame = ttk.Frame(self.root, padding=12)
-        frame.grid(row=0, column=0, sticky="nsew")
-        self.root.columnconfigure(0, weight=1)
-        self.root.rowconfigure(0, weight=1)
-        frame.columnconfigure(1, weight=1)
-        frame.rowconfigure(9, weight=1)
+        container = ctk.CTkFrame(self.root, corner_radius=12)
+        container.grid(row=0, column=0, sticky="nsew", padx=14, pady=14)
+        self.root.grid_columnconfigure(0, weight=1)
+        self.root.grid_rowconfigure(0, weight=1)
+        container.grid_columnconfigure(1, weight=1)
+        container.grid_rowconfigure(10, weight=1)
 
-        ttk.Label(frame, text="Server Base").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
-        ttk.Entry(frame, textvariable=self.base_var).grid(row=0, column=1, sticky="ew", pady=(0, 8))
+        label_font = ctk.CTkFont(size=13, weight="bold")
 
-        ttk.Label(frame, text="Room").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
-        ttk.Entry(frame, textvariable=self.room_var).grid(row=1, column=1, sticky="ew", pady=(0, 8))
+        ctk.CTkLabel(container, text="Server Base", font=label_font).grid(
+            row=0, column=0, sticky="w", padx=(0, 10), pady=(0, 8)
+        )
+        ctk.CTkEntry(container, textvariable=self.base_var, height=34).grid(row=0, column=1, sticky="ew", pady=(0, 8))
 
-        ttk.Label(frame, text="Token").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
-        ttk.Entry(frame, textvariable=self.token_var, show="*").grid(row=2, column=1, sticky="ew", pady=(0, 8))
+        ctk.CTkLabel(container, text="Room", font=label_font).grid(row=1, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
+        ctk.CTkEntry(container, textvariable=self.room_var, height=34).grid(row=1, column=1, sticky="ew", pady=(0, 8))
 
-        option_bar = ttk.Frame(frame)
+        ctk.CTkLabel(container, text="Token", font=label_font).grid(
+            row=2, column=0, sticky="w", padx=(0, 10), pady=(0, 8)
+        )
+        ctk.CTkEntry(container, textvariable=self.token_var, show="*", height=34).grid(
+            row=2, column=1, sticky="ew", pady=(0, 8)
+        )
+
+        option_bar = ctk.CTkFrame(container, fg_color="transparent")
         option_bar.grid(row=3, column=1, sticky="w", pady=(0, 8))
-        ttk.Checkbutton(option_bar, text="Use TLS (wss)", variable=self.use_tls_var).pack(side=tk.LEFT)
-        ttk.Checkbutton(option_bar, text="Verbose Logs", variable=self.verbose_var).pack(
-            side=tk.LEFT, padx=(12, 0)
+        ctk.CTkCheckBox(option_bar, text="Use TLS (wss)", variable=self.use_tls_var, onvalue=True, offvalue=False).pack(
+            side="left"
+        )
+        ctk.CTkCheckBox(option_bar, text="Verbose Logs", variable=self.verbose_var, onvalue=True, offvalue=False).pack(
+            side="left", padx=(12, 0)
         )
 
-        button_bar = ttk.Frame(frame)
-        button_bar.grid(row=4, column=1, sticky="w", pady=(0, 8))
-        self.start_btn = ttk.Button(button_bar, text="Start", command=self._on_start)
-        self.start_btn.pack(side=tk.LEFT)
-        self.stop_btn = ttk.Button(button_bar, text="Stop", command=self._on_stop)
-        self.stop_btn.pack(side=tk.LEFT, padx=(8, 0))
-        self.stop_btn.configure(state=tk.DISABLED)
-        ttk.Button(button_bar, text="Save Config", command=self._on_save_config).pack(side=tk.LEFT, padx=(8, 0))
-        ttk.Button(button_bar, text="Reload Config", command=self._on_reload_config).pack(side=tk.LEFT, padx=(8, 0))
+        behavior_bar = ctk.CTkFrame(container, fg_color="transparent")
+        behavior_bar.grid(row=4, column=1, sticky="w", pady=(0, 8))
+        ctk.CTkCheckBox(
+            behavior_bar,
+            text="Close button minimizes to tray",
+            variable=self.close_to_tray_var,
+            onvalue=True,
+            offvalue=False,
+        ).pack(side="left")
 
-        ttk.Label(frame, text="Status").grid(row=5, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
-        status_box = ttk.Frame(frame)
-        status_box.grid(row=5, column=1, sticky="w", pady=(0, 8))
-        ttk.Label(status_box, textvariable=self.status_var).pack(side=tk.LEFT)
-        tk.Label(status_box, text="*", fg="#777777").pack(side=tk.LEFT, padx=(8, 0))
-        self.status_dot = status_box.winfo_children()[-1]
+        startup_bar = ctk.CTkFrame(container, fg_color="transparent")
+        startup_bar.grid(row=5, column=1, sticky="w", pady=(0, 8))
+        self.autostart_check = ctk.CTkCheckBox(
+            startup_bar,
+            text="Run at Windows startup",
+            variable=self.autostart_var,
+            onvalue=True,
+            offvalue=False,
+        )
+        self.autostart_check.pack(side="left")
+        self.autostart_minimized_check = ctk.CTkCheckBox(
+            startup_bar,
+            text="Startup launch minimized to tray",
+            variable=self.autostart_minimized_var,
+            onvalue=True,
+            offvalue=False,
+        )
+        self.autostart_minimized_check.pack(side="left", padx=(12, 0))
 
-        ttk.Label(frame, text="Config Path").grid(row=6, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
-        ttk.Label(frame, textvariable=self.config_path_var).grid(row=6, column=1, sticky="w", pady=(0, 8))
-
-        ttk.Label(frame, text="Last Clipboard").grid(row=7, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
-        ttk.Entry(frame, textvariable=self.last_code_var, state="readonly").grid(
-            row=7, column=1, sticky="ew", pady=(0, 8)
+        button_bar = ctk.CTkFrame(container, fg_color="transparent")
+        button_bar.grid(row=6, column=1, sticky="w", pady=(0, 8))
+        self.start_btn = ctk.CTkButton(button_bar, text="Start", command=self._on_start, width=110)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ctk.CTkButton(button_bar, text="Stop", command=self._on_stop, width=110)
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        self.stop_btn.configure(state="disabled")
+        ctk.CTkButton(button_bar, text="Save Config", command=self._on_save_config, width=130).pack(
+            side="left", padx=(8, 0)
+        )
+        ctk.CTkButton(button_bar, text="Reload Config", command=self._on_reload_config, width=130).pack(
+            side="left", padx=(8, 0)
         )
 
-        ttk.Label(frame, text="Logs").grid(row=8, column=0, sticky="nw", padx=(0, 10), pady=(0, 8))
-        self.log_text = ScrolledText(frame, height=14, wrap=tk.WORD)
-        self.log_text.grid(row=9, column=0, columnspan=2, sticky="nsew")
-        self.log_text.configure(state=tk.DISABLED)
+        ctk.CTkLabel(container, text="Status", font=label_font).grid(row=7, column=0, sticky="w", padx=(0, 10), pady=(0, 8))
+        status_box = ctk.CTkFrame(container, fg_color="transparent")
+        status_box.grid(row=7, column=1, sticky="w", pady=(0, 8))
+        ctk.CTkLabel(status_box, textvariable=self.status_var).pack(side="left")
+        self.status_dot = ctk.CTkLabel(
+            status_box, text="*", text_color="#777777", font=ctk.CTkFont(size=18, weight="bold")
+        )
+        self.status_dot.pack(side="left", padx=(8, 0))
+
+        ctk.CTkLabel(container, text="Config Path", font=label_font).grid(
+            row=8, column=0, sticky="w", padx=(0, 10), pady=(0, 8)
+        )
+        ctk.CTkLabel(container, textvariable=self.config_path_var, anchor="w").grid(row=8, column=1, sticky="w", pady=(0, 8))
+
+        ctk.CTkLabel(container, text="Last Clipboard", font=label_font).grid(
+            row=9, column=0, sticky="w", padx=(0, 10), pady=(0, 8)
+        )
+        self.last_code_entry = ctk.CTkEntry(container, textvariable=self.last_code_var, height=34, state="disabled")
+        self.last_code_entry.grid(row=9, column=1, sticky="ew", pady=(0, 8))
+
+        ctk.CTkLabel(container, text="Logs", font=label_font).grid(row=10, column=0, sticky="nw", padx=(0, 10), pady=(0, 8))
+        self.log_text = ctk.CTkTextbox(container, corner_radius=8)
+        self.log_text.grid(row=10, column=1, sticky="nsew")
+        self.log_text.configure(state="disabled")
+
+        if not is_windows():
+            self.autostart_check.configure(state="disabled")
+            self.autostart_minimized_check.configure(state="disabled")
 
     def _update_status(self, status: str):
         self.status_var.set(status)
@@ -283,20 +511,28 @@ class GuiApp:
             "stopped": "#777777",
         }
         color = color_map.get(status, "#777777")
-        self.status_dot.configure(fg=color)
+        self.status_dot.configure(text_color=color)
 
         if status in ("stopped", "idle"):
-            self.start_btn.configure(state=tk.NORMAL)
-            self.stop_btn.configure(state=tk.DISABLED)
+            self.start_btn.configure(state="normal")
+            self.stop_btn.configure(state="disabled")
 
     def _append_log(self, line: str):
-        self.log_text.configure(state=tk.NORMAL)
-        self.log_text.insert(tk.END, line + "\n")
-        self.log_text.see(tk.END)
-        self.log_text.configure(state=tk.DISABLED)
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line + "\n")
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
 
     def _emit_event(self, kind: str, value):
         self.events.put((kind, str(value)))
+
+    def _on_autostart_toggle(self, *_args):
+        if self._autostart_toggle_busy:
+            return
+        enabled = bool(self.autostart_var.get())
+        state = "normal" if enabled else "disabled"
+        if hasattr(self, "autostart_minimized_check"):
+            self.autostart_minimized_check.configure(state=state)
 
     def _drain_events(self):
         try:
@@ -319,7 +555,64 @@ class GuiApp:
             "token": self.token_var.get().strip(),
             "use_tls": bool(self.use_tls_var.get()),
             "verbose": bool(self.verbose_var.get()),
+            "close_to_tray": bool(self.close_to_tray_var.get()),
+            "autostart": bool(self.autostart_var.get()),
+            "autostart_minimized": bool(self.autostart_minimized_var.get()),
         }
+
+    def _ensure_tray(self) -> bool:
+        if self.tray.start():
+            return True
+        messagebox.showerror("Tray unavailable", "System tray is unavailable on this system.")
+        return False
+
+    def _hide_to_tray(self):
+        if self.is_hidden_to_tray:
+            return
+        if not self._ensure_tray():
+            return
+        self.root.withdraw()
+        self.is_hidden_to_tray = True
+        self._append_log(f"[{time.strftime('%H:%M:%S')}] Window hidden to tray")
+
+    def _show_from_tray(self):
+        if not self.is_hidden_to_tray:
+            return
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        self.is_hidden_to_tray = False
+        self._append_log(f"[{time.strftime('%H:%M:%S')}] Window restored from tray")
+
+    def _tray_request_show(self):
+        self.root.after(0, self._show_from_tray)
+
+    def _tray_request_hide(self):
+        self.root.after(0, self._hide_to_tray)
+
+    def _tray_request_exit(self):
+        self.root.after(0, self._shutdown_and_exit)
+
+    def _shutdown_and_exit(self):
+        if self.is_exiting:
+            return
+        self.is_exiting = True
+        worker = self.worker
+        self.worker = None
+        if worker is not None:
+            worker.stop()
+        self.tray.stop()
+        self.root.destroy()
+
+    def _apply_autostart(self, enabled: bool, start_minimized: bool):
+        if not is_windows():
+            return
+        ok, msg = set_windows_autostart(enabled=enabled, start_minimized=start_minimized)
+        if ok:
+            self._append_log(f"[{time.strftime('%H:%M:%S')}] {msg}")
+        else:
+            self._append_log(f"[{time.strftime('%H:%M:%S')}] {msg}")
+            messagebox.showerror("Startup setting failed", msg)
 
     def _on_start(self):
         if self.worker is not None:
@@ -332,8 +625,8 @@ class GuiApp:
 
         self.worker = RelayWorker(cfg, self._emit_event)
         self.worker.start()
-        self.start_btn.configure(state=tk.DISABLED)
-        self.stop_btn.configure(state=tk.NORMAL)
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
         self._append_log(f"[{time.strftime('%H:%M:%S')}] Worker started")
 
     def _stop_worker_in_background(self, worker: RelayWorker):
@@ -346,7 +639,7 @@ class GuiApp:
 
         worker = self.worker
         self.worker = None
-        self.stop_btn.configure(state=tk.DISABLED)
+        self.stop_btn.configure(state="disabled")
         self._append_log(f"[{time.strftime('%H:%M:%S')}] Stopping worker...")
         threading.Thread(target=self._stop_worker_in_background, args=(worker,), daemon=True).start()
 
@@ -363,8 +656,13 @@ class GuiApp:
             "use_tls": cfg["use_tls"],
             "scheme": "wss" if cfg["use_tls"] else "ws",
             "verbose": cfg["verbose"],
+            "close_to_tray": cfg["close_to_tray"],
+            "autostart": cfg["autostart"],
+            "autostart_minimized": cfg["autostart_minimized"],
             "tray": False,
         }
+
+        self._apply_autostart(enabled=cfg["autostart"], start_minimized=cfg["autostart_minimized"])
 
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         self.config_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -378,20 +676,44 @@ class GuiApp:
         self.token_var.set(cfg["token"])
         self.use_tls_var.set(cfg["use_tls"])
         self.verbose_var.set(cfg["verbose"])
+        self.close_to_tray_var.set(cfg["close_to_tray"])
+        self._autostart_toggle_busy = True
+        self.autostart_var.set(cfg["autostart"])
+        self.autostart_minimized_var.set(cfg["autostart_minimized"])
+        self._autostart_toggle_busy = False
+        self._on_autostart_toggle()
         self.config_path_var.set(str(self.config_path))
         self._append_log(f"[{time.strftime('%H:%M:%S')}] Config reloaded")
 
     def _on_close(self):
-        worker = self.worker
-        self.worker = None
-        if worker is not None:
-            worker.stop()
-        self.root.destroy()
+        if self.is_exiting:
+            return
+        if self.close_to_tray_var.get():
+            self._hide_to_tray()
+            return
+        self._shutdown_and_exit()
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ClipRelay GUI client")
+    parser.add_argument(
+        "--start-minimized",
+        action="store_true",
+        help="Start the app minimized to system tray",
+    )
+    return parser.parse_args()
 
 
 def main():
-    root = tk.Tk()
-    app = GuiApp(root)
+    if ctk is None:
+        print("customtkinter is required. Please install dependencies from client/requirements.txt")
+        raise SystemExit(1)
+
+    args = parse_args()
+    ctk.set_appearance_mode("System")
+    ctk.set_default_color_theme("blue")
+    root = ctk.CTk()
+    app = GuiApp(root, start_minimized=bool(args.start_minimized))
     app._update_status("idle")
     root.mainloop()
 
