@@ -14,3 +14,5 @@ arboard = "3"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
+
+[package.metadata.tauri]

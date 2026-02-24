@@ -1,3 +1,5 @@
+#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+
 use arboard::Clipboard;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -336,15 +338,22 @@ pub fn run() {
                 .items(&[&show_item, &hide_item, &quit_item])
                 .build()?;
 
-            let _tray = TrayIconBuilder::new()
+            let tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => show_main_window(app),
                     "hide" => hide_main_window(app),
                     "quit" => app.exit(0),
                     _ => {}
-                })
-                .build(app)?;
+                });
+
+            let tray_builder = if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder.icon(icon)
+            } else {
+                tray_builder
+            };
+
+            let _tray = tray_builder.build(app)?;
 
             if start_minimized_flag() {
                 hide_main_window(app.handle());
